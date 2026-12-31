@@ -279,6 +279,11 @@ step_link() {
   #  -g2               keeps function names, which the spill pass needs to find the stack pointer
   #                    (and which make wasm stack traces readable).
   #  STACK_SIZE        LilyPond and Guile's evaluator recurse deeply.
+  #  --coalesce-locals after --spill-pointers: the spill pass leaves thousands of wasm locals in
+  #                    some functions (9077 in with_guile's wrapper), and a browser reserves
+  #                    machine stack for every one of them on each call. Safari 27 gives a
+  #                    worker about 392 KB of stack; uncoalesced, even four notes needed about
+  #                    498 KB there. Coalesced, they need about 61 KB.
   log "link lilypond.mjs"
   mkdir -p "$DIST" "$BUILD/link"; cd "$BUILD/lilypond"
   emcc $CFLAGS -c "$HERE/stubs/spawn.c" -o "$BUILD/link/spawn.o"
@@ -287,7 +292,7 @@ step_link() {
   em++ -O2 -g2 -fwasm-exceptions -sSUPPORT_LONGJMP=wasm \
     lily/out/*.o flower/out/library.a "$BUILD/link/spawn.o" \
     -Wl,--start-group $libs -lunistring -lffi -lgc -Wl,--end-group \
-    -sBINARYEN_EXTRA_PASSES=--spill-pointers \
+    -sBINARYEN_EXTRA_PASSES=--spill-pointers,--coalesce-locals \
     -sEMULATE_FUNCTION_POINTER_CASTS=1 \
     -sSTACK_SIZE=32MB -sINITIAL_MEMORY=256MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB \
     -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createLilyPond -sENVIRONMENT=web,worker,node \

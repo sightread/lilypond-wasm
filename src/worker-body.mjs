@@ -56,6 +56,9 @@ export async function handleMessage(data, post) {
       Object.values(result.files).map((bytes) => bytes.buffer),
     )
   } catch (error) {
-    post({ type: 'error', message: String(error?.stack || error) })
+    // WebKit's stack holds only frames, so name the error first ("RangeError: Maximum call...").
+    const head = String(error)
+    const stack = error?.stack ? String(error.stack) : ''
+    post({ type: 'error', message: stack.startsWith(head) ? stack : `${head}\n${stack}`.trim() })
   }
 }
