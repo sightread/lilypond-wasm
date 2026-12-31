@@ -21,7 +21,9 @@ export function scrubBuildPaths(bytes, extraPrefixes = []) {
 
   for (const prefix of prefixes) {
     const needle = Buffer.from(prefix)
-    const clean = Buffer.from('/build/lilypond-wasm'.padEnd(needle.length, '_'))
+    const clean = Buffer.from(
+      '/build/lilypond-wasm'.slice(0, needle.length).padEnd(needle.length, '_'),
+    )
     if (clean.length !== needle.length)
       throw new Error(`Build path is too short to scrub: ${prefix}`)
     for (

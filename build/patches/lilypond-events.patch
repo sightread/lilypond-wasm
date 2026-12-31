@@ -1,0 +1,262 @@
+For the events engine (build.sh events), which saves LilyPond's memory once it has started and
+converts each score from that image instead of starting again:
+  -dsnapshot           halt after initialization, so that the embedder can save the memory;
+                       lilypond_resume () processes one input file in a restored engine
+  -dinit-settings=FILE include FILE during initialization rather than before every input file
+  -dinit-bytecode=DIR  keep compiled copies of the procedures that .ly init files define, which
+                       LilyPond otherwise leaves interpreted
+font-encodings.scm is generated with the fonts, and only the PostScript backend reads it.
+bar-engraver.cc uses <iterator> without including it.
+--- a/lily/bar-engraver.cc
++++ b/lily/bar-engraver.cc
+@@ -35,6 +35,7 @@
+ #include "translator.icc"
+ 
+ #include <array>
++#include <iterator>
+ #include <numeric>
+ #include <string>
+ #include <vector>
+--- a/lily/include/lily-imports.hh
++++ b/lily/include/lily-imports.hh
+@@ -117,7 +117,9 @@
+ extern Variable key_signature_interface_alteration_positions;
+ extern Variable layout_extract_page_properties;
+ extern Variable parse_and_check_version;
++extern Variable eval_init_form;
+ extern Variable lilypond_main;
++extern Variable lilypond_resume;
+ extern Variable line_markup;
+ extern Variable f_location;
+ extern Variable lookup_markup_command;
+--- a/lily/lily-imports.cc
++++ b/lily/lily-imports.cc
+@@ -110,7 +110,9 @@
+   "key-signature-interface::alteration-positions");
+ Variable layout_extract_page_properties ("layout-extract-page-properties");
+ Variable parse_and_check_version ("parse-and-check-version");
++Variable eval_init_form ("eval-init-form");
+ Variable lilypond_main ("lilypond-main");
++Variable lilypond_resume ("lilypond-resume");
+ Variable line_markup ("line-markup");
+ Variable f_location ("%location");
+ Variable lookup_markup_command ("lookup-markup-command");
+--- a/lily/main.cc
++++ b/lily/main.cc
+@@ -19,6 +19,8 @@
+ 
+ #include "config.hh"
+ 
++#include <emscripten.h>
++
+ #include "main.hh"
+ #include "lily-guile.hh"
+ 
+@@ -463,6 +465,53 @@
+   exit (0);
+ }
+ 
++// Calls Module.onSnapshot, which saves the linear memory and throws out of
++// WebAssembly.  Nothing returns from here.
++EM_JS (void, snapshot_halt, (), { Module["onSnapshot"](); });
++
++// Defined in build/events/collect-once.c.
++extern "C" void collect_for_snapshot ();
++extern "C" void engine_restored ();
++
++LY_DEFINE (ly_snapshot, "ly:snapshot", 0, 0, 0, (),
++           R"(
++Halt, so that the embedding program can save the engine's memory.
++           )")
++{
++  scm_flush_all_ports ();
++  fflush (nullptr);
++  collect_for_snapshot ();
++  snapshot_halt ();
++  return SCM_UNSPECIFIED;
++}
++
++static void *
++resume_with_guile (void *file)
++{
++  Lily::lilypond_resume (
++    ly_list (scm_from_utf8_string (static_cast<char const *> (file))));
++  return nullptr;
++}
++
++extern "C"
++{
++  // Add a directory to the search path of a restored engine, like -I.
++  EMSCRIPTEN_KEEPALIVE void lilypond_add_include_path (char const *path)
++  {
++    global_path.append (path);
++  }
++
++  // Process one input file in an engine restored from a snapshot.  Ends in
++  // exit (), as main () does.
++  EMSCRIPTEN_KEEPALIVE void lilypond_resume (char const *file)
++  {
++    engine_restored ();
++    scm_with_guile (resume_with_guile, const_cast<char *> (file));
++    // Only an uncaught error, already reported, gets here.
++    exit (1);
++  }
++}
++
+ // Set up local language text locale (if available from configure)
+ static void
+ setup_localisation ()
+--- a/lily/parse-scm.cc
++++ b/lily/parse-scm.cc
+@@ -312,7 +312,7 @@
+   if (!compile)
+     {
+       // The simple case: evaluation.
+-      return scm_primitive_eval (ps->form_);
++      return Lily::eval_init_form (ps->form_);
+     }
+   // The complex case: compilation.  We have to do something a bit
+   // awkward here.  This should really be
+--- a/scm/lily.scm
++++ b/scm/lily.scm
+@@ -20,6 +20,7 @@
+ 
+ (use-modules ((ice-9 format) #:select ((format . ice9-format)))
+              (ice-9 rdelim)
++             ((ice-9 binary-ports) #:select (put-bytevector))
+              (ice-9 optargs)
+              (oop goops)
+              (srfi srfi-1)
+@@ -347,6 +348,19 @@
+                                 "Include book titles in preview images.")
+     (include-eps-fonts #t
+                        "Include fonts in separate-system EPS files.")
++    (init-settings ()
++                   "If string FOO is given as an argument, include
++file `FOO' (using LilyPond syntax) once, at the end of
++LilyPond's own initialization, instead of before every
++input file.  This can be passed several times to process
++several files."
++                   #:type string
++                   #:accumulative? #t)
++    (init-bytecode #f
++                   "A directory of compiled procedures from the init files
++and `init-settings' files.  Ones it lacks are compiled
++and added."
++                   #:type string-or-false)
+     (include-settings ()
+                       "If string FOO is given as an argument, include
+ file `FOO' (using LilyPond syntax) for global
+@@ -447,6 +461,10 @@
+                            #:type string-or-false)
+     (show-available-fonts #f
+                           "List available font names.")
++    (snapshot #f
++              "Halt after initialization, so that the embedding
++program can save the engine's memory and later resume
++it once per input file.")
+     (staff-size 20
+                 "Set default staff size (in pt)."
+                 #:type ,positive-number?)
+@@ -757,7 +775,6 @@
+     "layout-beam"
+     "parser-clef"
+     "layout-slur"
+-    "font-encodings"
+ 
+     "bar-line"
+     "flag-styles"
+@@ -1148,11 +1165,17 @@
+   (let ((log-file (and (ly:get-option 'separate-log-files) (dup 2)))
+         (failed (lilypond-all files)))
+     (if log-file (ly:stderr-redirect log-file))
+-    (if (pair? failed)
+-        (begin (ly:error (G_ "failed files: ~S") (string-join failed))
+-               (ly:exit 1 #f))
+-        (begin
+-          (ly:exit 0 #f)))))
++    (lilypond-exit failed)))
++
++(define (lilypond-exit failed)
++  (if (pair? failed)
++      (begin (ly:error (G_ "failed files: ~S") (string-join failed))
++             (ly:exit 1 #f))
++      (ly:exit 0 #f)))
++
++(define-public (lilypond-resume files)
++  "Process @var{files} in an engine restored from a snapshot."
++  (lilypond-exit (lilypond-files files)))
+ 
+ (define-public (session-start-record)
+   (for-each (lambda (v)
+@@ -1166,7 +1189,52 @@
+   ;; can spawn threads (since version 1.48.3) without leading to hangs.
+   (ly:reset-all-fonts)
+   (ly:parse-init "declarations-init.ly")
++  (when (ly:get-option 'snapshot)
++    (ly:snapshot))
++  (lilypond-files files))
++
++;; The parser evaluates embedded Scheme, which leaves the procedures it defines
++;; interpreted.  That suits an input file's one-off expressions, but an engine
++;; saved with `snapshot' runs the init files' procedures for every score.
++(define init-procedure-count 0)
++
++(define (defines-procedure? form)
++  (and (pair? form)
++       (or (memq (car form)
++                 '(lambda lambda* case-lambda define* define*-public
++                   define-music-function define-scheme-function
++                   define-event-function define-void-function
++                   define-syntax-function define-markup-command
++                   define-markup-list-command make-engraver))
++           (and (memq (car form) '(define define-public))
++                (pair? (cdr form))
++                (pair? (cadr form)))
++           (any defines-procedure?
++                (let loop ((l form) (forms '()))
++                  (if (pair? l) (loop (cdr l) (cons (car l) forms)) forms))))))
++
++(define-public (eval-init-form form)
++  "Evaluate @var{form} from an init file, using the @code{init-bytecode} option's
++directory if @var{form} defines a procedure."
++  (if (and (not first-session-done?)
++           (ly:get-option 'init-bytecode)
++           (defines-procedure? form))
++      (let ((file (format #f "~a/~a.go"
++                          (ly:get-option 'init-bytecode) init-procedure-count)))
++        (set! init-procedure-count (1+ init-procedure-count))
++        (unless (file-exists? file)
++          (let ((bytecode ((module-ref (resolve-interface '(system base compile))
++                                       'compile)
++                           form #:to 'bytecode #:env (current-module))))
++            (call-with-output-file file
++              (lambda (port) (put-bytevector port bytecode))
++              #:binary #t)))
++        (((module-ref (resolve-interface '(system vm loader))
++                      'load-thunk-from-file)
++          file)))
++      (primitive-eval form)))
+ 
++(define (lilypond-files files)
+   (let* ((failed '())
+          (debug-lifetimes-limit (ly:get-option 'debug-gc-object-lifetimes))
+          (separate-logs (ly:get-option 'separate-log-files))
+--- a/ly/declarations-init.ly
++++ b/ly/declarations-init.ly
+@@ -167,4 +167,15 @@
+ 
+ setDefaultDurationToQuarter = { c4 }
+ 
++%% init.ly defines these again for every input file.  Defining them here first
++%% makes the settings below see the same variables.
++#(define toplevel-scores (list))
++#(define toplevel-bookparts (list))
++
++$(for-each
++   (lambda (file)
++     (ly:parser-include-string
++      (format #f "\\include \"~a\"" file)))
++   (ly:get-option 'init-settings))
++
+ #(session-save)

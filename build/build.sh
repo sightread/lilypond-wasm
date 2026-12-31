@@ -5,6 +5,7 @@
 #   bun run fetch-sources       # download and verify the source archives first
 #   ./build/build.sh            # every step, in order, ending with a complete dist/
 #   ./build/build.sh guile      # one step (see the case at the bottom)
+#   ./build/build.sh events     # the events engine, once glib, guile and pango are built
 #
 # Sources are expected under work/src/<name>-<version>; everything is installed into
 # work/prefix, a wasm32 sysroot that pkg-config is pointed at. work/ is scratch: it is created
@@ -235,11 +236,16 @@ step_pango() {
 }
 
 step_lilypond() {
+  compile_lilypond "$SRC/lilypond-2.26.0" "$BUILD/lilypond"
+}
+
+compile_lilypond() { # srcdir builddir
   # Only the C++ is built here: flower (LilyPond's utility library) and the lilypond binary's
   # objects. Fonts, Scheme, and .ly init files are runtime data, taken from a native install of
   # the same version at packaging time (stubs/bin fakes the font tools configure insists on).
-  log "lilypond (configure + flower + lily)"
-  rm -rf "$BUILD/lilypond"; mkdir -p "$BUILD/lilypond"; cd "$BUILD/lilypond"
+  local src="$1" build="$2"
+  log "lilypond (configure + flower + lily) in $build"
+  rm -rf "$build"; mkdir -p "$build"; cd "$build"
   # Prefer Homebrew's keg-only GNU tools when available, while retaining normal PATH discovery
   # on Linux and other build hosts.
   local tools="$HERE/stubs/bin" flex_include="" make_command="make"
@@ -258,7 +264,10 @@ step_lilypond() {
     done
   fi
   [ -n "$flex_include" ] || { echo "cannot find FlexLexer.h; install Flex and put it on PATH" >&2; exit 1; }
-  PATH="$tools:$PATH" emconfigure "$SRC/lilypond-2.26.0/configure" \
+  # On Linux it sits in /usr/include, whose glibc headers must stay off Emscripten's search path.
+  mkdir -p "$BUILD/flex-include" && cp "$flex_include/FlexLexer.h" "$BUILD/flex-include/"
+  flex_include="$BUILD/flex-include"
+  PATH="$tools:$PATH" emconfigure "$src/configure" \
     --host=wasm32-unknown-emscripten --build="$(cc -dumpmachine)" --prefix="$PREFIX" --disable-documentation --disable-debugging \
     --with-flexlexer-dir="$flex_include"
   PATH="$tools:$PATH" emmake "$make_command" -C flower -j "$JOBS"
@@ -303,6 +312,56 @@ step_link() {
   ls -la "$DIST"
 }
 
+# Not part of `all`. The events engine: a second, much smaller LilyPond that translates a score into
+# its event document (see packages/lilypond-eventdocument) but cannot draw it, and that starts already
+# initialized. It needs no fonts, no drawing libraries and no native LilyPond.
+#   build/events/no-fonts.cc      replaces LilyPond's font code, and with it Cairo, Pango,
+#                                 HarfBuzz, FreeType and Fontconfig
+#   build/events/collect-once.c   replaces the garbage collector after start-up, so pointers need
+#                                 not be spilled for it
+#   build/events/bake.mjs         runs the start-up and writes the result into the module
+# It also does without EMULATE_FUNCTION_POINTER_CASTS, whose thunks are a third of the full engine:
+# no score has needed one here, and a cast that did would trap rather than misbehave.
+step_events() {
+  local src="$SRC/lilypond-2.26.0-events" build="$BUILD/lilypond-events" out="$BUILD/link-events"
+  local listener="${EVENT_LISTENER:-$ROOT/../lilypond-eventdocument/event-document.ily}"
+  if [ ! -d "$src" ]; then
+    mkdir -p "$BUILD/unpack" && tar -xf "$SRC/lilypond-2.26.0.tar.gz" -C "$BUILD/unpack"
+    (cd "$BUILD/unpack/lilypond-2.26.0" && patch -p1 <"$HERE/patches/lilypond-events.patch")
+    mv "$BUILD/unpack/lilypond-2.26.0" "$src"
+  fi
+  [ -f "$build/flower/out/library.a" ] || compile_lilypond "$src" "$build"
+
+  log "link lilypond-events"
+  mkdir -p "$out"; cd "$build"
+  local flags name wrap="" objects
+  flags="$(pkg-config --cflags guile-3.0 pangoft2 cairo freetype2)"
+  emcc $CFLAGS -c "$HERE/stubs/spawn.c" -o "$out/spawn.o"
+  emcc $CFLAGS -c "$HERE/events/no-tables.c" -o "$out/no-tables.o"
+  emcc $CFLAGS $flags -c "$HERE/events/collect-once.c" -o "$out/collect-once.o"
+  em++ $CXXFLAGS -std=c++17 -DHAVE_CONFIG_H -I"$src/lily/include" -Ilily/out \
+    -I"$src/flower/include" -I"$build" $flags -c "$HERE/events/no-fonts.cc" -o "$out/no-fonts.o"
+  objects="$(ls lily/out/*.o | grep -vE "/(cairo|pango-font|pango-select|ttf|open-type-font|open-type-font-scheme|otf-scheme|freetype|freetype-error|font-config|font-config-scheme|all-font-metrics|all-font-metrics-scheme|pango-font-scheme|font-select)\.o$")"
+  for name in free realloc GC_{malloc,malloc_atomic,generic_malloc,generic_malloc_many} \
+    GC_{malloc_explicitly_typed,realloc,free,gcollect,gcollect_and_unmap,collect_a_little} \
+    GC_{register_finalizer_no_order,invoke_finalizers,general_register_disappearing_link} \
+    GC_{unregister,move}_disappearing_link GC_clear_stack GC_is_heap_ptr; do
+    wrap="$wrap -Wl,--wrap=$name"
+  done
+  em++ -O2 -g2 -fwasm-exceptions -sSUPPORT_LONGJMP=wasm \
+    $objects flower/out/library.a "$out"/*.o $wrap \
+    -L"$PREFIX/lib" -Wl,--start-group -lguile-3.0 -lglib-2.0 -lpcre2-8 -lunistring -lffi -lgc -Wl,--end-group \
+    -sBINARYEN_EXTRA_PASSES=--coalesce-locals \
+    -sSTACK_SIZE=32MB -sINITIAL_MEMORY=256MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB \
+    -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createLilyPond -sENVIRONMENT=web,worker,node \
+    -sEXIT_RUNTIME=1 -sINVOKE_RUN=0 -sFORCE_FILESYSTEM=1 \
+    -sEXPORTED_RUNTIME_METHODS=FS,callMain,ccall,ENV,HEAPU8,stackSave \
+    -sEXPORTED_FUNCTIONS=_main,_sbrk,_lilypond_resume,_lilypond_add_include_path \
+    -o "$out/lilypond.mjs"
+  node "$HERE/events/bake.mjs" "$out" "$src" "$listener"
+  ls -la "$DIST"
+}
+
 # LilyPond's runtime data: its .ly and .scm sources, its PostScript, and its fonts. Only the
 # first two come out of the source tarball; Emmentaler is generated by MetaFont and FontForge,
 # and the URW and TeX Gyre families are not in the tarball at all. Rather than reproduce a font
@@ -338,7 +397,7 @@ patch_once() { # srcdir patchname
 
 case "${1:-all}" in
   cross) write_cross_file ;;
-  zlib|libpng|expat|freetype|harfbuzz|libunistring|libffi|gc|guile|glib|fribidi|pixman|cairo|fontconfig|pango|lilypond|link|data|notices)
+  zlib|libpng|expat|freetype|harfbuzz|libunistring|libffi|gc|guile|glib|fribidi|pixman|cairo|fontconfig|pango|lilypond|link|data|events|notices)
     write_cross_file; "step_$1" ;;
   all)
     write_cross_file

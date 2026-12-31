@@ -9,7 +9,7 @@ const source = await readFile(new URL('./scale.ly', import.meta.url), 'utf8')
 const decode = (bytes) => new TextDecoder().decode(bytes)
 
 test('SVG engraving and MIDI from bundled runtime', async () => {
-  const svg = await compiler.compile(source)
+  const svg = await compiler.compile(source, { format: 'svg' })
   assert.match(decode(svg.files['score.svg']), /<svg[\s>]/)
   assert.match(decode(svg.files['score.svg']), /LilyPond in WebAssembly/)
   assert.equal(decode(svg.files['score.midi'].subarray(0, 4)), 'MThd')
@@ -62,7 +62,9 @@ test('virtual include search paths', async () => {
 
 test('invalid score returns failure and diagnostics', async () => {
   await assert.rejects(
-    compiler.compile('\\version "2.26.0"\n\\score { \\notARealCommand }'),
+    compiler.compile('\\version "2.26.0"\n\\score { \\notARealCommand }', {
+      format: 'svg',
+    }),
     (error) => error instanceof LilyPondCompileError && /error:/.test(error.logs.join('\n')),
   )
 })
@@ -125,12 +127,8 @@ function countNoteOns(bytes) {
 test('grace-free-midi.ily unfolds repeats and drops grace notes', async () => {
   const helper = await readFile(new URL('../helpers/grace-free-midi.ily', import.meta.url))
   const graceAndRepeat = await compiler.compile(
-    '\\version "2.26.0"\n\\score { \\repeat volta 2 { \\acciaccatura d8 c4 } }',
-    {
-      format: 'midi',
-      files: { 'grace-free-midi.ily': helper },
-      includeSettings: 'grace-free-midi.ily',
-    },
+    '\\version "2.26.0"\n\\include "grace-free-midi.ily"\n\\score { \\repeat volta 2 { \\acciaccatura d8 c4 } }',
+    { files: { 'grace-free-midi.ily': helper } },
   )
   // Discards the source's own (nonexistent) \midi output entirely: only the helper's score
   // renders, so there is exactly one output file.
@@ -158,8 +156,8 @@ test('an idle compiler does not hold the runtime open', async () => {
   const program = `
     import { createReusableCompiler } from ${JSON.stringify(new URL('../src/index.mjs', import.meta.url).href)}
     const compiler = createReusableCompiler()
-    const result = await compiler.compile(${JSON.stringify(source)}, { format: 'midi' })
-    if (!result.files['score.midi']) throw new Error('no midi')
+    const result = await compiler.compile(${JSON.stringify(source)})
+    if (!result.files['score.events.json']) throw new Error('no events')
     console.log('compiled')
   `
   const child = Bun.spawn(['bun', '-e', program], { stdout: 'pipe', stderr: 'pipe' })
@@ -188,8 +186,8 @@ test('preload resolves, and a compile after it reuses the loaded engine', async 
     const later = []
     await fresh.preload({ onProgress: (progress) => later.push(progress) })
     assert.deepEqual(later, [])
-    const result = await fresh.compile(source, { format: 'midi' })
-    assert.equal(decode(result.files['score.midi'].subarray(0, 4)), 'MThd')
+    const result = await fresh.compile(source)
+    assert.ok(result.files['score.events.json'])
   } finally {
     fresh.dispose()
   }

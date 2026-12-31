@@ -151,7 +151,7 @@ export function createReusableCompiler() {
 }
 
 /** Compile once, tearing the worker down afterward. Use `createReusableCompiler` for batches:
- *  this unpacks the ~30 MB runtime again on every call. */
+ *  this loads the engine again on every call. */
 export async function compile(source, options = {}) {
   const compiler = createReusableCompiler()
   try {

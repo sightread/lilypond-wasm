@@ -14,7 +14,7 @@ import { DIST_FILES } from '../src/dist-files.mjs'
 
 export const OWNER = 'sightread'
 export const REPO = 'lilypond-wasm'
-export const RELEASE = 'v0.2.1'
+export const RELEASE = 'v0.3.0'
 export const FILES = DIST_FILES
 export const DIST_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist')
 
@@ -42,7 +42,7 @@ export async function assertDist() {
 }
 
 /**
- * The engine is 30 MB across three files, so the budget has to cover reading the body, not just
+ * The engines are 63 MB across six files, so the budget has to cover reading the body, not just
  * getting a response: an AbortSignal passed to fetch cancels the stream too, and a 3 minute cap
  * was aborting a download that takes over 4 on a slow line. Failures are reported as themselves
  * rather than as a bare DOMException, whose default dump is a page of unrelated error codes.

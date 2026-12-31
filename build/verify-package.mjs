@@ -13,9 +13,10 @@ await copyFile(
 )
 // Absolute build paths leak the packager's home directory into the shipped binary; scrubbing
 // happens at link time, so anything left here means a build step was skipped.
-const wasm = (await readFile(join(DIST_DIR, 'lilypond.wasm'))).toString('latin1')
-for (const forbidden of ['/Users/', '/home/', 'github_pat_', 'ghp_']) {
-  if (wasm.includes(forbidden))
-    throw new Error(`lilypond.wasm contains forbidden text: ${forbidden}`)
+for (const name of ['lilypond.wasm', 'lilypond-events.wasm']) {
+  const wasm = (await readFile(join(DIST_DIR, name))).toString('latin1')
+  for (const forbidden of ['/Users/', '/home/', 'github_pat_', 'ghp_']) {
+    if (wasm.includes(forbidden)) throw new Error(`${name} contains forbidden text: ${forbidden}`)
+  }
 }
 console.log('Verified publishable LilyPond runtime artifacts')

@@ -9,6 +9,9 @@ const DIST_URLS = {
   'lilypond.mjs': new URL('../dist/lilypond.mjs', import.meta.url),
   'lilypond.wasm': new URL('../dist/lilypond.wasm', import.meta.url),
   'runtime.data.bin': new URL('../dist/runtime.data.bin', import.meta.url),
+  'lilypond-events.mjs': new URL('../dist/lilypond-events.mjs', import.meta.url),
+  'lilypond-events.wasm': new URL('../dist/lilypond-events.wasm', import.meta.url),
+  'lilypond-events-modules.bin': new URL('../dist/lilypond-events-modules.bin', import.meta.url),
 }
 
 /** dist/ is fetched, not committed, so both of its entry points fail the same helpful way. */
@@ -24,18 +27,24 @@ async function distUrl(name) {
   return url
 }
 
-let engine
-function loadEngine() {
-  return (engine ??= distUrl('lilypond.mjs').then((url) =>
-    import(/* @vite-ignore */ url.href).then((module) => module.default),
-  ))
+const engines = new Map()
+/** The function that instantiates an engine, from its .mjs in dist/. */
+export function loadEngine(name = 'lilypond.mjs') {
+  if (!engines.has(name))
+    engines.set(
+      name,
+      distUrl(name).then((url) =>
+        import(/* @vite-ignore */ url.href).then((module) => module.default),
+      ),
+    )
+  return engines.get(name)
 }
 
 /**
  * Given a filename, return the bytes for that dist file.
  * Pass an onProgress callback if interested in download progress.
  */
-async function readDist(name, onProgress = () => {}) {
+export async function readDist(name, onProgress = () => {}) {
   const url = await distUrl(name)
   const pinnedBytes = DIST_FILES[name][1]
   if (url.protocol === 'file:') {
@@ -68,16 +77,20 @@ async function readDist(name, onProgress = () => {}) {
 
 /** The compiled engine. Compile once and pass it to every `compile` as `wasmModule`, so each
  *  fresh engine instance skips downloading and compiling 15 MB of WebAssembly. */
-export async function loadWasm({ onProgress } = {}) {
-  return WebAssembly.compile(await readDist('lilypond.wasm', onProgress))
+export async function loadWasm() {
+  return WebAssembly.compile(await readDist('lilypond.wasm'))
 }
 
 /** Unpack the runtime data into the assets `compile` installs. Load once and reuse across
  *  fresh engine instances; every compile needs a fresh engine but not fresh assets. */
-export async function loadRuntime(bytes, { onProgress } = {}) {
-  bytes ??= await readDist('runtime.data.bin', onProgress)
+export async function loadRuntime(bytes) {
+  bytes ??= await readDist('runtime.data.bin')
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
-  const buffer = await new Response(stream).arrayBuffer()
+  return unpackFiles(await new Response(stream).arrayBuffer())
+}
+
+/** [path, bytes] for each file in a buffer that the build packed. */
+export function unpackFiles(buffer) {
   const length = new DataView(buffer).getUint32(0, true)
   if (length > buffer.byteLength - 4) throw new Error('Invalid runtime manifest length')
   const manifest = JSON.parse(decoder.decode(new Uint8Array(buffer, 4, length)))
@@ -85,7 +98,7 @@ export async function loadRuntime(bytes, { onProgress } = {}) {
     throw new Error('Unsupported runtime data')
   const data = new Uint8Array(buffer, 4 + length)
   return manifest.entries.map(([path, offset, size]) => {
-    if (!/^\/(lilypond|guile)\//.test(path) && path !== '/fonts.conf')
+    if (!/^\/(lilypond|guile|settings)\//.test(path) && path !== '/fonts.conf')
       throw new Error('Invalid runtime path')
     if (
       path.split('/').includes('..') ||
@@ -100,7 +113,7 @@ export async function loadRuntime(bytes, { onProgress } = {}) {
   })
 }
 
-function inputPath(name) {
+export function inputPath(name) {
   if (
     !name ||
     name.startsWith('/') ||

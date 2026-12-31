@@ -1,28 +1,23 @@
 /**
- * Measure the standalone WASM runtime over this package's fixtures.
+ * Measure the events engine over this package's fixtures.
  *
  *   bun benchmarks/compile.ts [--runs N]
  *
  * Reports the first and warm compile times for a small score, a representative notation
- * fixture, and a Scheme/GC stress fixture, plus the process memory retained after each case.
+ * fixture, and a Scheme stress fixture, plus the process memory retained after each case.
  * Needs dist/ already fetched (`bun run fetch-dist`).
  */
 import { readFile } from 'node:fs/promises'
-import type { CompileOptions } from '@sightread/lilypond-wasm'
 import { assertDist } from '../build/fetch-dist.mjs'
 
 const runsArg = process.argv.indexOf('--runs')
 const runs = runsArg >= 0 ? Number(process.argv[runsArg + 1]) : 3
 if (!Number.isSafeInteger(runs) || runs < 1) throw new Error('--runs must be a positive integer')
 
-const cases: readonly {
-  name: string
-  fixture: string
-  options: CompileOptions
-}[] = [
-  { name: 'scale (SVG + MIDI)', fixture: 'scale.ly', options: { format: 'svg' } },
-  { name: 'notation (MIDI)', fixture: 'parity.ly', options: { format: 'midi' } },
-  { name: 'Scheme/GC stress (MIDI)', fixture: 'gc-stress.ly', options: { format: 'midi' } },
+const cases = [
+  { name: 'scale', fixture: 'scale.ly' },
+  { name: 'notation', fixture: 'parity.ly' },
+  { name: 'Scheme stress', fixture: 'gc-stress.ly' },
 ]
 
 async function time<T>(fn: () => Promise<T>): Promise<{ elapsed: number; value: T }> {
@@ -49,7 +44,7 @@ async function main() {
   const rows: { name: string; first: number; warm: number; rss: number; buffers: number }[] = []
   for (const benchmark of cases) {
     const source = await readFile(new URL(`../test/${benchmark.fixture}`, import.meta.url), 'utf8')
-    const run = async () => compiler.compile(source, benchmark.options)
+    const run = async () => compiler.compile(source)
     const first = await time(run)
     const warm = await mean(run, runs)
     if (typeof Bun !== 'undefined') Bun.gc(true)
